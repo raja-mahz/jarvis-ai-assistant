@@ -1,0 +1,20 @@
+# Jarvis AI Assistant — Python Dependencies
+# Install with: pip install -r requirements.txt
+
+# Google Gemini API
+google-generativeai>=0.7.0
+
+# Environment variable management
+python-dotenv>=1.0.0
+
+# Voice: Speech-to-text
+SpeechRecognition>=3.10.0
+
+# Voice: Text-to-speech
+pyttsx3>=2.90
+
+# Audio backend for pyttsx3 (Linux/ALSA)
+pyaudio>=0.2.14
+
+# Requests (used internally by google-generativeai)
+requests>=2.31.0
