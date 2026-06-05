@@ -1,18 +1,18 @@
 """
 main.py - Jarvis AI Assistant Entry Point
-Runs the main loop: listens for voice or text input, gets AI response,
-executes tools, speaks the reply.
 """
 
 import os
 import sys
 import signal
-from logger import setup_logger, print_jarvis_header, print_separator
-jarvis_log = setup_logger()
 import time
+import readline   # enables up-arrow history in text input (stdlib, no install)
 
+from logger import setup_logger, print_jarvis_header
 
-# ─── Startup Banner ───────────────────────────────────────────────────────────
+jarvis_log = setup_logger()
+
+# ─── Banner ───────────────────────────────────────────────────────────────────
 
 BANNER = r"""
      ____.                  .__
@@ -25,61 +25,48 @@ BANNER = r"""
         Powered by Google Gemini 2.5 Flash
 """
 
+_C_CYAN  = "\033[96m"
+_C_GREEN = "\033[92m"
+_C_RESET = "\033[0m"
 
-def print_banner():
-    print("\033[96m" + BANNER + "\033[0m")  # Cyan color
+# ─── Shutdown ─────────────────────────────────────────────────────────────────
 
+_shutdown = False
 
-# ─── Graceful Shutdown ────────────────────────────────────────────────────────
+def _handle_signal(sig, frame):
+    global _shutdown
+    _shutdown = True
+    print(f"\n[Jarvis] Signal received — shutting down...")
 
-_shutdown_requested = False
-
-
-def _signal_handler(sig, frame):
-    global _shutdown_requested
-    print("\n\n[Jarvis] Shutdown signal received. Goodbye!")
-    _shutdown_requested = True
-
-
-signal.signal(signal.SIGINT, _signal_handler)
-signal.signal(signal.SIGTERM, _signal_handler)
+signal.signal(signal.SIGINT,  _handle_signal)
+signal.signal(signal.SIGTERM, _handle_signal)
 
 
-# ─── Main Loop ────────────────────────────────────────────────────────────────
+# ─── Entry Point ─────────────────────────────────────────────────────────────
 
-def main():
-    global _shutdown_requested
+def main() -> None:
+    global _shutdown
 
-    print_banner()
+    print(_C_CYAN + BANNER + _C_RESET)
+    print_jarvis_header()
 
-    # ── Validate config ──────────────────────────────────────────────────────
+    # ── Validate config ───────────────────────────────────────────────────────
     from config import validate_config, ASSISTANT_NAME, USER_NAME
-    valid, msg = validate_config()
-    if not valid:
+    ok, msg = validate_config()
+    if not ok:
         print(f"\033[91m[Error] {msg}\033[0m")
         sys.exit(1)
 
-    print(f"[Jarvis] Starting up for {USER_NAME}...")
-
-    # ── Initialize components ─────────────────────────────────────────────────
+    # ── Memory ────────────────────────────────────────────────────────────────
     try:
         from memory import Memory
         memory = Memory()
-        print("[Jarvis] Memory loaded.")
+        print(f"[Jarvis] Memory ready ({memory.summary()}).")
     except Exception as e:
-        print(f"[Jarvis] Warning: Memory init failed — {e}. Continuing without persistence.")
-        from memory import Memory
-        memory = Memory.__new__(Memory)
-        memory.history = []
-        memory.session_start = ""
-        memory.filepath = ""
-        memory.save = lambda: None
-        memory.add_user_message = lambda t: memory.history.append({"role": "user", "content": t})
-        memory.add_assistant_message = lambda t: None
-        memory.get_gemini_history = lambda: []
-        memory.clear = lambda: None
-        memory.summary = lambda: "Memory unavailable."
+        print(f"[Jarvis] Warning: Memory unavailable ({e}). Running without persistence.")
+        memory = _NullMemory()
 
+    # ── AI engine ─────────────────────────────────────────────────────────────
     try:
         from jarvis import Jarvis
         ai = Jarvis(memory=memory)
@@ -87,166 +74,144 @@ def main():
         print(f"\033[91m[Error] {e}\033[0m")
         sys.exit(1)
     except Exception as e:
-        print(f"\033[91m[Error] Unexpected startup error: {e}\033[0m")
+        print(f"\033[91m[Error] Startup failed: {e}\033[0m")
         sys.exit(1)
 
+    # ── Voice ─────────────────────────────────────────────────────────────────
     try:
         from voice import VoiceInterface
         voice = VoiceInterface()
         print(voice.status())
     except Exception as e:
-        print(f"[Jarvis] Warning: Voice init failed — {e}. Text-only mode.")
-        voice = _DummyVoice()
+        print(f"[Jarvis] Voice unavailable ({e}). Text-only mode.")
+        voice = _NullVoice()
 
-    # ── Welcome message ───────────────────────────────────────────────────────
-    welcome = (
-        f"Hello {USER_NAME}! I'm {ASSISTANT_NAME}, your AI laptop assistant. "
-        f"{'I can hear you — just speak!' if voice.mic_available else 'Type your commands below.'} "
-        f"Type 'help' to see what I can do."
-    )
-    print(f"\n\033[92m[{ASSISTANT_NAME}]\033[0m {welcome}\n")
-    voice.speak(f"Hello {USER_NAME}! I'm {ASSISTANT_NAME}, ready to help.")
+    # ── Welcome ───────────────────────────────────────────────────────────────
+    input_hint = "I can hear you — just speak!" if voice.mic_available else "Type your commands below."
+    welcome = f"Hello {USER_NAME}! I'm {ASSISTANT_NAME}, your AI assistant. {input_hint}"
+    _print_response(welcome, ASSISTANT_NAME)
+    voice.speak_async(f"Hello {USER_NAME}! I'm {ASSISTANT_NAME}, ready to help.")
 
-    # ── Main input loop ───────────────────────────────────────────────────────
-    input_mode =  "text"
-    consecutive_errors = 0
-    max_consecutive_errors = 5
+    # ── Main loop ─────────────────────────────────────────────────────────────
+    input_mode = "text"
+    error_streak = 0
 
-    while not _shutdown_requested:
+    while not _shutdown:
         try:
-            user_input = _get_input(voice, input_mode)
+            user_input = _get_input(voice, input_mode, USER_NAME)
 
             if user_input is None:
-                # Voice timeout or failure — stay in loop
-                consecutive_errors += 1
-                if consecutive_errors >= max_consecutive_errors:
-                    print("[Jarvis] Too many consecutive voice errors. Switching to text input.")
+                error_streak += 1
+                if error_streak >= 5:
+                    print("[Jarvis] Too many voice errors — switching to text input.")
                     input_mode = "text"
-                    consecutive_errors = 0
+                    error_streak = 0
                 continue
 
-            consecutive_errors = 0
+            error_streak = 0
             user_input = user_input.strip()
 
             if not user_input:
                 continue
 
-            # Exit commands
-            if user_input.lower() in ("exit", "quit", "bye", "goodbye",
-                                       "shut down", "shutdown", "stop"):
+            # ── Exit ──────────────────────────────────────────────────────────
+            if user_input.lower() in ("exit", "quit", "bye", "goodbye", "shutdown", "stop"):
                 farewell = f"Goodbye, {USER_NAME}! Have a great day."
-                print(f"\n\033[92m[{ASSISTANT_NAME}]\033[0m {farewell}")
-                voice.speak(farewell)
+                _print_response(farewell, ASSISTANT_NAME)
+                voice.speak_async(farewell)
+                time.sleep(0.5)
                 break
 
-            # Toggle input mode
-            if user_input.lower() in ("switch to text", "text mode", "disable voice"):
+            # ── Mode switching ────────────────────────────────────────────────
+            if user_input.lower() in ("text mode", "switch to text", "disable voice"):
                 input_mode = "text"
-                msg = "Switched to text input mode."
-                print(f"\n\033[92m[{ASSISTANT_NAME}]\033[0m {msg}")
-                voice.speak(msg)
+                _print_response("Switched to text input.", ASSISTANT_NAME)
                 continue
-
-            if user_input.lower() in ("switch to voice", "voice mode", "enable voice"):
+            if user_input.lower() in ("voice mode", "switch to voice", "enable voice"):
                 if voice.mic_available:
                     input_mode = "voice"
-                    msg = "Switched to voice input mode."
-                    print(f"\n\033[92m[{ASSISTANT_NAME}]\033[0m {msg}")
-                    voice.speak(msg)
+                    _print_response("Switched to voice input.", ASSISTANT_NAME)
                 else:
-                    msg = "Microphone not available. Staying in text mode."
-                    print(f"\n\033[92m[{ASSISTANT_NAME}]\033[0m {msg}")
+                    _print_response("No microphone available.", ASSISTANT_NAME)
                 continue
 
-            # Echo user input (for voice mode clarity)
+            # Echo in voice mode
             if input_mode == "voice":
                 print(f"\033[93m[You]\033[0m {user_input}")
 
-            # ── Get AI response ──────────────────────────────────────────────
-            print(f"\033[90m[{ASSISTANT_NAME}] Thinking...\033[0m")
-            response = ai.process(user_input)
+            # ── Process ───────────────────────────────────────────────────────
+            response, was_streamed = ai.process(user_input)
 
-            # Print response
-            print(f"\n\033[92m[{ASSISTANT_NAME}]\033[0m {response}\n")
+            if not was_streamed:
+                _print_response(response, ASSISTANT_NAME)
+            else:
+                print()  # spacing after streamed output
 
-            # Speak response
-            voice.speak(response)
+            voice.speak_async(response)
 
         except KeyboardInterrupt:
-            _shutdown_requested = True
-            print("\n[Jarvis] Interrupted. Shutting down...")
+            _shutdown = True
+            print("\n[Jarvis] Interrupted.")
             break
         except EOFError:
-            # stdin closed (e.g. piped input finished)
-            print("\n[Jarvis] Input stream ended. Shutting down.")
+            print("\n[Jarvis] Input stream ended.")
             break
         except Exception as e:
-            print(f"\033[91m[Jarvis] Unexpected loop error: {e}\033[0m")
-            consecutive_errors += 1
-            if consecutive_errors >= max_consecutive_errors:
-                print("[Jarvis] Too many errors. Please restart.")
+            print(f"\033[91m[Jarvis] Loop error: {e}\033[0m")
+            error_streak += 1
+            if error_streak >= 5:
+                print("[Jarvis] Too many errors — please restart.")
                 break
             time.sleep(0.5)
 
     # ── Cleanup ───────────────────────────────────────────────────────────────
     try:
         memory.save()
-        print("[Jarvis] Memory saved.")
+        print("[Jarvis] Memory saved. Goodbye!")
     except Exception:
         pass
 
-    print(f"[Jarvis] Session ended. Goodbye, {USER_NAME}!")
+
+# ─── Helpers ─────────────────────────────────────────────────────────────────
+
+def _print_response(text: str, name: str) -> None:
+    print(f"\n{_C_GREEN}[{name}]{_C_RESET} {text}\n")
 
 
-# ─── Input Helper ─────────────────────────────────────────────────────────────
-
-def _get_input(voice, mode: str):
-    """
-    Get user input via voice or text depending on current mode.
-    
-    Args:
-        voice: VoiceInterface instance.
-        mode: 'voice' or 'text'.
-    Returns:
-        Input string or None.
-    """
+def _get_input(voice, mode: str, user_name: str):
+    """Get input from voice or text, return string or None."""
     if mode == "voice":
-        text = voice.listen_safe()
-        if text is None:
-            # Offer text fallback prompt
-            try:
-                print("\033[90m(No voice detected. Press Enter to type, or wait for mic)\033[0m", end="", flush=True)
-                # Non-blocking: just return None to retry voice next iteration
-            except Exception:
-                pass
-        return text
-    else:
-        try:
-            from config import USER_NAME
-            user_input = input(f"\033[93m[{USER_NAME}]\033[0m ")
-            return user_input
-        except (EOFError, KeyboardInterrupt):
-            raise
+        return voice.listen_safe()
+    try:
+        return input(f"\033[93m[{user_name}]\033[0m ")
+    except (EOFError, KeyboardInterrupt):
+        raise
 
 
-# ─── Dummy Voice (fallback if VoiceInterface fails to import) ─────────────────
+# ─── Null fallbacks ───────────────────────────────────────────────────────────
 
-class _DummyVoice:
-    """No-op voice interface used when voice.py fails to initialize."""
+class _NullVoice:
     mic_available = False
     tts_available = False
-
-    def listen_safe(self):
-        return None
-
-    def speak(self, text: str) -> None:
-        pass
-
-    def status(self) -> str:
-        return "Voice: unavailable (import error)"
+    def listen_safe(self): return None
+    def speak(self, text): pass
+    def speak_async(self, text): pass
+    def status(self): return "Voice: unavailable"
 
 
-# ─── Entry Point ──────────────────────────────────────────────────────────────
+class _NullMemory:
+    history = []
+    session_start = ""
+    filepath = ""
+    def save(self): pass
+    def add_user_message(self, t): self.history.append({"role": "user", "content": t})
+    def add_assistant_message(self, t): pass
+    def get_gemini_history(self): return []
+    def clear(self): self.history.clear()
+    def summary(self): return "memory unavailable"
+
+
+# ─── Run ─────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
     main()
